@@ -311,8 +311,15 @@ has no card charge at all.
 **Don't take an online order's charge from its `payments`.** Target lists them net of later refunds:
 a bag fee refunded days after the charge leaves the card amount below what the bank was charged.
 They can also leave a tender out (a second gift card that only the invoice listed). Use the
-invoices' card payments; without the invoice details, `grand_total` less the non-card tenders in
-`payments` is what the card was charged for a single-charge order.
+invoices' card payments.
+
+**Nor from `grand_total` alone.** It can leave out a bag fee the invoice charged: a 2026-11 store
+pickup had `grand_total` $51.29, while its one invoice and the bank charge were $51.49 (a $0.20
+`PAPER_BAG` line, with no refund). When an order has one charge and that invoice's `amount` (in the
+list) equals `grand_total`, the invoice details don't change the answer: `grand_total` less the
+non-card tenders in `payments` is the card charge. Otherwise read the invoice. In the 2024-10 to
+2026-10 history, 73 of 76 single-charge orders had an invoice equal to `grand_total`; the other 3
+differed by a digital coupon that the invoice counts and the order doesn't.
 
 Checked on 2026-10-13 against the bank: of two years of one household's orders, 43 of 43 receipts
 (card tenders), 29 of 29 per-shipment charges (invoice card payments) and 71 of 72 single-charge
@@ -350,6 +357,10 @@ on the order (its line `charges` say `Bag Fee`). Shipping shows up as a line cha
 - **Quantities:** history entries in store have only `original_quantity`. A line with neither
   `quantity` nor `original_quantity` counts as 1.
 - **$0 lines:** receipts list the paper bag as a $0.00 `PAPER_BAG` item.
+- **Order lines split on an invoice:** an invoice can list one order line as several lines with the
+  same `order_line_key` (e.g. two units, one with a coupon), and each repeats the order line's
+  `quantity` while `effective_amount` is that part's. Add up the amounts and count the quantity
+  once. Seen in 3 of 39 invoices.
 - **Time zones:** online timestamps are UTC (`…Z`). In-store timestamps carry a **Central time**
   offset (`-05:00` / `-06:00`) even for stores elsewhere, so convert to the store's or the person's
   zone before taking the calendar day.

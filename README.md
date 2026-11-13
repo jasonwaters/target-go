@@ -82,7 +82,9 @@ few seconds per order.
 ```
 
 An online order shipped in parts can be charged once per shipment, so match bank transactions to
-`charges`, not to `total`. In-store receipts are one charge, `card_charged`.
+`charges`, not to `total`. In-store receipts are one charge, `card_charged`. Even an order charged
+once can be charged more than its `total` (a bag fee the total leaves out), which `card_charged`
+includes.
 
 ## MCP server
 
@@ -113,6 +115,10 @@ if _, err := client.EnsureFresh(ctx, 15*time.Minute); err != nil { … }
 
 summaries, complete, err := client.Summaries(ctx, target.ListOptions{Since: time.Now().AddDate(0, 0, -30)})
 p, err := client.Purchase(ctx, summaries[0].ID)
+
+// With the history entry (target.HistorySince), and without the one request that can't change
+// what was charged: an order charged once for exactly its total then has no charges.
+p, err = target.ReadPurchase(ctx, client, entry.ID(), target.PurchaseOptions{History: &entry, SkipWholeInvoice: true})
 
 // Target's own responses, for fields the Purchase view leaves out:
 order, err := client.OnlineOrder(ctx, "912000000000001")
