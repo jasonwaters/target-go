@@ -356,7 +356,7 @@ func (a *app) orders(ctx context.Context, args []string) error {
 	purchases := []*target.Purchase{}
 	failed := 0
 	for _, s := range summaries {
-		p, err := client.Purchase(ctx, s.ID)
+		p, err := client.PurchaseOf(ctx, s)
 		if target.IsFatal(err) {
 			return err
 		}

@@ -114,7 +114,8 @@ if err != nil { … }
 if _, err := client.EnsureFresh(ctx, 15*time.Minute); err != nil { … }
 
 summaries, complete, err := client.Summaries(ctx, target.ListOptions{Since: time.Now().AddDate(0, 0, -30)})
-p, err := client.Purchase(ctx, summaries[0].ID)
+p, err := client.PurchaseOf(ctx, summaries[0])            // its history entry names items Target sent without one
+p, err = client.Purchase(ctx, "912000000000001")           // by id alone
 
 // With the history entry (target.HistorySince), and without the one request that can't change
 // what was charged: an order charged once for exactly its total then has no charges.

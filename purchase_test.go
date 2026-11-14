@@ -221,6 +221,39 @@ func TestClientSummaries(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestClientPurchaseOf(t *testing.T) {
+	var order OnlineOrder
+	loadJSON(t, "online_order.json", &order)
+	order.Packages[0].OrderLines[0].Item.Description = "" // sent without its catalog fields
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/post_orders/v1/orders/history":
+			serveFile(t, "history_online.json")(w, r)
+		case "/post_orders/v1/" + order.OrderNumber:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(order)
+		default:
+			http.NotFound(w, r) // no invoices: not charged yet
+		}
+	})
+	ctx := context.Background()
+	summaries, _, err := client.Summaries(ctx, ListOptions{Since: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Kinds: []string{KindOnline}})
+	require.NoError(t, err)
+	require.Len(t, summaries, 1)
+
+	p, err := client.PurchaseOf(ctx, summaries[0])
+	require.NoError(t, err)
+	assert.Equal(t, "LEGO City F1 Williams Racing & Haas F1 Race Cars 60464", p.Items[0].Name, "named from the history entry")
+
+	p, err = client.Purchase(ctx, summaries[0].ID)
+	require.NoError(t, err)
+	assert.Empty(t, p.Items[0].Name, "Purchase has no history entry")
+
+	p, err = client.PurchaseOf(ctx, Summary{ID: order.OrderNumber})
+	require.NoError(t, err)
+	assert.Empty(t, p.Items[0].Name, "a Summary made by hand has no entry either")
+}
+
 type fakeReader struct {
 	online   *OnlineOrder
 	store    *StoreOrder

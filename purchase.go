@@ -29,6 +29,8 @@ type Summary struct {
 	Total     float64       `json:"total" jsonschema:"grand total in dollars"`
 	OrderType string        `json:"order_type,omitempty" jsonschema:"Target's order type, e.g. Sales or STORES"`
 	Items     []SummaryItem `json:"items"`
+
+	entry *OrderSummary // the history entry it was made from, for PurchaseOf
 }
 
 // SummaryItem is an item of a Summary.
@@ -108,7 +110,7 @@ func SummaryOf(s OrderSummary) Summary {
 		kind = KindStore
 	}
 	placed, day := times(s.Date())
-	out := Summary{ID: s.ID(), Kind: kind, PlacedAt: placed, Date: day, Total: roundCents(float64(s.Summary.GrandTotal)), OrderType: s.OrderType, Items: []SummaryItem{}}
+	out := Summary{ID: s.ID(), Kind: kind, PlacedAt: placed, Date: day, Total: roundCents(float64(s.Summary.GrandTotal)), OrderType: s.OrderType, Items: []SummaryItem{}, entry: &s}
 	for _, line := range s.Lines() {
 		out.Items = append(out.Items, SummaryItem{TCIN: line.Item.TCIN, Name: line.Item.Name(), Quantity: line.Qty()})
 	}
@@ -241,6 +243,13 @@ func chargeFrom(inv *Invoice, orderLines map[string]OrderLine, names map[string]
 // every charge: two requests plus one per charge, where a receipt takes one.
 func (c *Client) Purchase(ctx context.Context, id string) (*Purchase, error) {
 	return ReadPurchase(ctx, c, id, PurchaseOptions{})
+}
+
+// PurchaseOf fetches the order or receipt a Summary lists, like Purchase, but with the history entry
+// the Summary was made from (see PurchaseOptions.History), which names items Target sent without a
+// name. For a Summary not made by Summaries or SummaryOf, it's Purchase(ctx, s.ID).
+func (c *Client) PurchaseOf(ctx context.Context, s Summary) (*Purchase, error) {
+	return ReadPurchase(ctx, c, s.ID, PurchaseOptions{History: s.entry})
 }
 
 // PurchaseReader is what ReadPurchase reads from: a Client, or a stand-in in tests.
