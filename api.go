@@ -48,7 +48,7 @@ type OrderSummary struct {
 
 // Date returns when the order was placed, as Target sent it.
 func (s OrderSummary) Date() string {
-	return firstNonEmpty(s.PlacedDate, s.OrderDate)
+	return cmp.Or(s.PlacedDate, s.OrderDate)
 }
 
 // Lines returns the order's item lines from either list format, without cancelled packages.
@@ -61,10 +61,12 @@ func (s OrderSummary) Lines() []OrderLine {
 
 // ID returns the order number, or the receipt id for an in-store purchase.
 func (s OrderSummary) ID() string {
-	if s.OrderNumber != "" {
-		return s.OrderNumber
-	}
-	return s.StoreReceiptID
+	return cmp.Or(s.OrderNumber, s.StoreReceiptID)
+}
+
+// IsReturn reports whether the entry is a return rather than a purchase (its order type says so).
+func (s OrderSummary) IsReturn() bool {
+	return strings.Contains(strings.ToLower(s.OrderType), "return")
 }
 
 // Totals is the pricing block of an order.
@@ -200,11 +202,11 @@ type PaymentTransaction struct {
 
 // SubType returns the tender's subtype from either response format.
 func (p PaymentTransaction) SubType() string {
-	return firstNonEmpty(p.PaymentSubType, p.PaymentSubtype)
+	return cmp.Or(p.PaymentSubType, p.PaymentSubtype)
 }
 
 // DisplayName returns the tender's name as target.com shows it ("Target Circle Debit Card").
-func (p PaymentTransaction) DisplayName() string { return firstNonEmpty(p.SubTypeValue, p.DisplayType) }
+func (p PaymentTransaction) DisplayName() string { return cmp.Or(p.SubTypeValue, p.DisplayType) }
 
 // IsCard reports whether the tender was charged to a card or account (see IsCardTender).
 func (p PaymentTransaction) IsCard() bool { return IsCardTender(p.PaymentType, p.SubType()) }
@@ -295,6 +297,8 @@ type InvoiceLine struct {
 // Money is a dollar amount that Target may send as a string ("12.34"), a number, or null.
 type Money float64
 
+var moneyFormatting = strings.NewReplacer("$", "", ",", "")
+
 // UnmarshalJSON accepts "12.34", "$12.34", "1,234.56", 12.34, "" and null.
 func (m *Money) UnmarshalJSON(data []byte) error {
 	data = bytes.TrimSpace(data)
@@ -307,7 +311,7 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &s); err != nil {
 			return err
 		}
-		s = strings.NewReplacer("$", "", ",", "").Replace(strings.TrimSpace(s))
+		s = moneyFormatting.Replace(strings.TrimSpace(s))
 		if s == "" {
 			*m = 0
 			return nil
@@ -332,13 +336,4 @@ func ParseTime(s string) time.Time {
 		}
 	}
 	return time.Time{}
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

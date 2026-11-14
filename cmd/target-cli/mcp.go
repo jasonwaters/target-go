@@ -30,7 +30,7 @@ type accounts struct {
 func (a *app) accounts() (*accounts, error) {
 	acc := &accounts{app: a, clients: map[string]*target.Client{}}
 	if a.sessionFile != "" {
-		name := statusOf(a.sessionFile, &target.Session{}).Account
+		name := accountName(a.sessionFile)
 		acc.names, acc.def = []string{name}, name
 		return acc, nil
 	}
@@ -39,7 +39,7 @@ func (a *app) accounts() (*accounts, error) {
 		return nil, err
 	}
 	for _, f := range files {
-		acc.names = append(acc.names, strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "session-"), ".json"))
+		acc.names = append(acc.names, accountName(f))
 	}
 	if len(acc.names) == 0 {
 		return nil, fmt.Errorf("%w: no saved Target logins in %s (save one with target-cli set-session)", target.ErrNotAuthenticated, a.sessionDir)
@@ -191,9 +191,7 @@ Saved logins: %s (default %s). In-store purchases can show up under several logi
 			if err != nil {
 				return nil, out, err
 			}
-			st := statusOf(path, session)
-			st.Account = name
-			out.Logins = append(out.Logins, st)
+			out.Logins = append(out.Logins, statusOf(path, session))
 		}
 		if len(out.Logins) == 0 {
 			return nil, out, fmt.Errorf("no saved Target login %q (have: %s)", in.Account, strings.Join(acc.names, ", "))

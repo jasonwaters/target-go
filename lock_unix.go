@@ -33,13 +33,9 @@ func lockFile(ctx context.Context, path string) (func(), error) {
 			_ = f.Close()
 			return nil, err
 		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if err := sleep(ctx, 100*time.Millisecond); err != nil {
 			_ = f.Close()
-			return nil, ctx.Err()
-		case <-timer.C:
+			return nil, err
 		}
 	}
 }

@@ -127,13 +127,14 @@ invoices, err := client.Invoices(ctx, "912000000000001")   // invoices.Charges()
 raw, err := client.Get(ctx, "/post_orders/v1/912000000000001")
 ```
 
-Logins: `ParseSession` reads a pasted cURL command or Cookie header, `SaveSession`/`LoadSession`
-store it, and `Refresh` renews it. A client made with `Open` re-reads the file before renewing and
+Logins: `ParseSession` reads a pasted cURL command or Cookie header, `Client.Verify` tests it,
+`SaveSession`/`LoadSession` store it, and `Refresh` renews it. A client made with `Open` re-reads the file before renewing and
 saves the renewal at once, under a lock (`<file>.lock`) that other programs using the same file
 take too, so they can share a login on one machine. With `NewClient`, saving is up to you.
 
 Errors: `ErrNotAuthenticated` (no login, or Target rejected it, or it can't be renewed),
-`ErrBlocked` (bot protection or HTTP 429), `ErrNotFound`. Requests are paced with `WithPacing`
+`ErrBlocked` (bot protection or HTTP 429), `ErrNotFound`. `IsFatal(err)` tells an error that stops
+every request (the first two, or the context ending) from one about a single order. Requests are paced with `WithPacing`
 (default 3 s plus up to 2 s of jitter); `WithDumpDir` saves every response.
 
 ## Development
