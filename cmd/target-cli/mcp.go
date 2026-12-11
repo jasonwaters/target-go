@@ -324,6 +324,7 @@ func (a *app) newMCPHTTPHandler(acc *accounts) http.Handler {
 		Logger:    a.logger,
 	})
 	mux.Handle("/mcp", a.logMCPRequest(mcpHandler))
+	a.registerSessionUpload(mux, acc)
 	return mux
 }
 
