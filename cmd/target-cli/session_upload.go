@@ -36,6 +36,22 @@ func (a *app) registerSessionUpload(mux *http.ServeMux, acc *accounts) {
 		}
 		a.handleTargetSessionUpload(w, r, acc)
 	})
+	mux.HandleFunc("GET /session/status", func(w http.ResponseWriter, r *http.Request) {
+		if !validBearerBcrypt(r.Header.Get("Authorization"), hashBytes) {
+			writeSessionJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		names, _, err := acc.discover()
+		if err != nil {
+			writeSessionJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		accounts := make([]map[string]string, 0, len(names))
+		for _, name := range names {
+			accounts = append(accounts, map[string]string{"account": name})
+		}
+		writeSessionJSON(w, http.StatusOK, map[string]any{"accounts": accounts})
+	})
 }
 
 func validBearerBcrypt(header string, hashBytes []byte) bool {
