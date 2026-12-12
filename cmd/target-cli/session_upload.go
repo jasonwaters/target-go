@@ -62,39 +62,43 @@ func validBearerBcrypt(header string, hashBytes []byte) bool {
 	return bcrypt.CompareHashAndPassword(hashBytes, []byte(strings.TrimSpace(token))) == nil
 }
 
-func (a *app) handleTargetSessionUpload(w http.ResponseWriter, r *http.Request, acc *accounts) {
+type parsedUpload struct {
+	account      string
+	path         string
+	session      *target.Session
+	cookieCount  int
+	shouldVerify bool
+}
+
+func parseSessionUploadRequest(r *http.Request, acc *accounts) (parsedUpload, int, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSessionUploadBytes+1))
 	if err != nil {
-		writeSessionJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
-		return
+		return parsedUpload{}, http.StatusBadRequest, fmt.Errorf("failed to read request body")
 	}
 	if len(raw) > maxSessionUploadBytes {
-		writeSessionJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
-		return
+		return parsedUpload{}, http.StatusRequestEntityTooLarge, fmt.Errorf("request body too large")
 	}
 
 	var payload sessionUploadPayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		writeSessionJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid JSON: %v", err)})
-		return
+		return parsedUpload{}, http.StatusBadRequest, fmt.Errorf("invalid JSON: %v", err)
 	}
 
 	account := strings.TrimSpace(payload.Account)
 	if account == "" {
 		account = "default"
 	}
-	path, err := target.SessionPath(a.sessionDir, account)
+	path, err := acc.path(account)
 	if err != nil {
-		writeSessionJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
+		return parsedUpload{}, http.StatusBadRequest, err
 	}
-	if len(payload.Cookies) == 0 {
-		writeSessionJSON(w, http.StatusBadRequest, map[string]string{"error": "cookies map is empty"})
-		return
+	cookieHeader, cookieCount := formatCookieHeader(payload.Cookies)
+	if cookieCount == 0 {
+		return parsedUpload{}, http.StatusBadRequest, fmt.Errorf("cookies map is empty")
 	}
 
 	session := &target.Session{
-		Cookie:  formatCookieHeader(payload.Cookies),
+		Cookie:  cookieHeader,
 		Headers: map[string]string{},
 		SavedAt: time.Now().UTC(),
 	}
@@ -102,9 +106,24 @@ func (a *app) handleTargetSessionUpload(w http.ResponseWriter, r *http.Request, 
 		session.Headers["user-agent"] = ua
 	}
 
-	shouldVerify := payload.Verify == nil || *payload.Verify
-	if shouldVerify {
-		client := target.NewClient(session, a.opts...)
+	return parsedUpload{
+		account:      account,
+		path:         path,
+		session:      session,
+		cookieCount:  cookieCount,
+		shouldVerify: payload.Verify == nil || *payload.Verify,
+	}, http.StatusOK, nil
+}
+
+func (a *app) handleTargetSessionUpload(w http.ResponseWriter, r *http.Request, acc *accounts) {
+	req, statusCode, err := parseSessionUploadRequest(r, acc)
+	if err != nil {
+		writeSessionJSON(w, statusCode, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if req.shouldVerify {
+		client := target.NewClient(req.session, a.opts...)
 		if _, err := client.OrderHistory(r.Context(), target.PurchaseOnline, 1, 1); err != nil {
 			writeSessionJSON(w, http.StatusUnprocessableEntity, map[string]string{
 				"error": fmt.Sprintf("not saved, Target refused the session: %v", err),
@@ -113,24 +132,26 @@ func (a *app) handleTargetSessionUpload(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	if err := target.SaveSession(path, session); err != nil {
-		writeSessionJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	acc.mu.Lock()
+	saveErr := target.SaveSession(req.path, req.session)
+	if saveErr == nil {
+		delete(acc.clients, req.account)
+	}
+	acc.mu.Unlock()
+	if saveErr != nil {
+		writeSessionJSON(w, http.StatusInternalServerError, map[string]string{"error": saveErr.Error()})
 		return
 	}
 
-	acc.mu.Lock()
-	delete(acc.clients, account)
-	acc.mu.Unlock()
-
-	a.logger.Info("updated Target session via /session", "account", account, "cookie_count", len(payload.Cookies), "verified", shouldVerify)
+	a.logger.Info("updated Target session via /session", "account", req.account, "cookie_count", req.cookieCount, "verified", req.shouldVerify)
 	writeSessionJSON(w, http.StatusOK, map[string]any{
-		"account":      account,
-		"cookie_count": len(payload.Cookies),
-		"verified":     shouldVerify,
+		"account":      req.account,
+		"cookie_count": req.cookieCount,
+		"verified":     req.shouldVerify,
 	})
 }
 
-func formatCookieHeader(cookies map[string]string) string {
+func formatCookieHeader(cookies map[string]string) (string, int) {
 	names := make([]string, 0, len(cookies))
 	for k := range cookies {
 		if strings.TrimSpace(k) != "" {
@@ -142,7 +163,7 @@ func formatCookieHeader(cookies map[string]string) string {
 	for _, k := range names {
 		pairs = append(pairs, fmt.Sprintf("%s=%s", k, cookies[k]))
 	}
-	return strings.Join(pairs, "; ")
+	return strings.Join(pairs, "; "), len(names)
 }
 
 func writeSessionJSON(w http.ResponseWriter, status int, v any) {
