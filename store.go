@@ -49,12 +49,8 @@ func (c *Client) EnsureFresh(ctx context.Context, minLeft time.Duration) (bool, 
 		if ok && left > 0 {
 			unlock()
 			c.logger.Info("waiting for the Target login to expire before renewing it", "expires", exp.Format(time.RFC3339))
-			timer := time.NewTimer(left + renewWait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return false, ctx.Err()
-			case <-timer.C:
+			if err := sleep(ctx, left+renewWait); err != nil {
+				return false, err
 			}
 			continue // another process may have renewed it meanwhile
 		}
@@ -93,11 +89,7 @@ func (c *Client) reload() error {
 	if err != nil {
 		return err
 	}
-	if c.session == nil {
-		c.session = saved
-	} else {
-		*c.session = *saved
-	}
+	*c.session = *saved // in place: Session() hands out this pointer
 	return nil
 }
 

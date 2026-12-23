@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,14 @@ var (
 	// ErrNotFound means Target answered 404.
 	ErrNotFound = errors.New("target: not found")
 )
+
+// IsFatal reports whether err stops every request, not just the one that got it: Target rejected
+// the login or its bot protection answered, or the context ended. Callers reading several orders
+// stop at such an error and carry on past any other.
+func IsFatal(err error) bool {
+	return errors.Is(err, ErrNotAuthenticated) || errors.Is(err, ErrBlocked) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // Session is a signed-in target.com browser session: its cookies, the x-api-key the page used and
 // the browser's other request headers (user-agent etc.), so requests look like that browser's.
@@ -207,6 +217,16 @@ func (c *Client) Check(ctx context.Context, rawURL string) error {
 	return err
 }
 
+// Verify tests the session before it is saved: it replays the request the session was copied from
+// (SourceURL), which target.com itself just made, or else reads the first page of online orders.
+func (c *Client) Verify(ctx context.Context) error {
+	if c.session != nil && c.session.SourceURL != "" {
+		return c.Check(ctx, c.session.SourceURL)
+	}
+	_, err := c.OrderHistory(ctx, PurchaseOnline, 1, 10)
+	return err
+}
+
 // Get fetches any JSON API on Target's API host with the session and returns the body as Target
 // sent it. target is a path with an optional query ("/post_orders/v1/912000000000001") or a whole
 // https URL on target.com. Errors are reported like the other calls'.
@@ -215,21 +235,29 @@ func (c *Client) Get(ctx context.Context, target string) (json.RawMessage, error
 	if err != nil {
 		return nil, fmt.Errorf("target: bad URL %q: %w", target, err)
 	}
+	onTarget := u.Scheme == "https" && u.User == nil && isTargetHost(u.Hostname())
+	var full string
 	switch {
-	case u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//"):
-	case u.Scheme == "https" && u.User == nil && (u.Hostname() == "target.com" || strings.HasSuffix(u.Hostname(), ".target.com")):
-		if c.baseURL == DefaultBaseURL {
-			var out json.RawMessage
-			return out, c.do(ctx, u.String(), u.Path, &out)
+	case onTarget && c.baseURL == DefaultBaseURL:
+		full = u.String()
+	case onTarget, u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//"):
+		if strings.Contains(u.Path, "..") {
+			return nil, fmt.Errorf("target: bad path %q", target)
 		}
+		full = c.baseURL + u.RequestURI()
 	default:
 		return nil, fmt.Errorf("target: not a target.com URL: %q", target)
 	}
-	if strings.Contains(u.Path, "..") {
-		return nil, fmt.Errorf("target: bad path %q", target)
-	}
 	var out json.RawMessage
-	return out, c.do(ctx, c.baseURL+u.RequestURI(), u.Path, &out)
+	if err := c.do(ctx, full, u.Path, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// isTargetHost reports whether host is target.com or one of its subdomains.
+func isTargetHost(host string) bool {
+	return host == "target.com" || strings.HasSuffix(host, ".target.com")
 }
 
 // Online order numbers are digits; receipt ids are digit groups joined by dashes.
@@ -311,18 +339,27 @@ func (c *Client) pace(ctx context.Context) error {
 		if c.jitter > 0 {
 			gap += rand.N(c.jitter)
 		}
-		if wait := gap - time.Since(c.last); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
+		if err := sleep(ctx, gap-time.Since(c.last)); err != nil {
+			return err
 		}
 	}
 	c.last = time.Now()
 	return nil
+}
+
+// sleep waits for d (if positive), or until ctx ends.
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *Client) dump(path string, body []byte) {
@@ -341,13 +378,14 @@ func (c *Client) dump(path string, body []byte) {
 
 // classify turns a non-API answer into ErrBlocked or ErrNotAuthenticated.
 func classify(status int, contentType string, body []byte, path string) error {
-	snippet := strings.TrimSpace(string(body))
-	if len(snippet) > 200 {
-		snippet = snippet[:200]
-	}
 	if isChallenge(contentType, body) {
 		return fmt.Errorf("%w (HTTP %d on %s)", ErrBlocked, status, path)
 	}
+	if status >= 200 && status <= 299 {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(body)
+	snippet := string(trimmed[:min(len(trimmed), 200)])
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return fmt.Errorf("%w (HTTP %d on %s): %s", ErrNotAuthenticated, status, path, snippet)
@@ -355,19 +393,27 @@ func classify(status int, contentType string, body []byte, path string) error {
 		return fmt.Errorf("%w (HTTP 429 on %s)", ErrBlocked, path)
 	case status == http.StatusNotFound:
 		return fmt.Errorf("%w (HTTP 404 on %s): %s", ErrNotFound, path, snippet)
-	case status < 200 || status > 299:
+	default:
 		return fmt.Errorf("target: HTTP %d on %s: %s", status, path, snippet)
 	}
-	return nil
 }
 
+// challengeMarkers appear only on PerimeterX's challenge page. An API answer (JSON) also counts as
+// a challenge if it names PerimeterX at all; ordinary target.com pages embed its script.
+var (
+	challengeMarkers    = []string{"px-captcha", "press & hold"}
+	apiChallengeMarkers = append(slices.Clip(challengeMarkers), "perimeterx", "_pxappid")
+)
+
 func isChallenge(contentType string, body []byte) bool {
-	if strings.Contains(strings.ToLower(contentType), "text/html") {
-		return true
-	}
-	lower := strings.ToLower(string(body[:min(len(body), 64<<10)]))
-	for _, marker := range []string{"px-captcha", "perimeterx", "press & hold", "_pxappid"} {
-		if strings.Contains(lower, marker) {
+	return strings.Contains(strings.ToLower(contentType), "text/html") || containsAny(body, 64<<10, apiChallengeMarkers)
+}
+
+// containsAny reports whether the first limit bytes of body contain any of markers, ignoring case.
+func containsAny(body []byte, limit int, markers []string) bool {
+	lower := bytes.ToLower(body[:min(len(body), limit)])
+	for _, marker := range markers {
+		if bytes.Contains(lower, []byte(marker)) {
 			return true
 		}
 	}

@@ -47,7 +47,7 @@ func (a *app) newAccounts() *accounts {
 // discover returns the current saved login names and the default account name.
 func (acc *accounts) discover() ([]string, string, error) {
 	if acc.app.sessionFile != "" {
-		name := statusOf(acc.app.sessionFile, &target.Session{}).Account
+		name := accountName(acc.app.sessionFile)
 		return []string{name}, name, nil
 	}
 	files, err := filepath.Glob(filepath.Join(acc.app.sessionDir, "session-*.json"))
@@ -56,7 +56,7 @@ func (acc *accounts) discover() ([]string, string, error) {
 	}
 	names := make([]string, 0, len(files))
 	for _, f := range files {
-		names = append(names, strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "session-"), ".json"))
+		names = append(names, accountName(f))
 	}
 	slices.Sort(names)
 	if len(names) == 0 {
@@ -229,9 +229,7 @@ func (a *app) newMCPServer(acc *accounts) *mcp.Server {
 			if err != nil {
 				return nil, out, err
 			}
-			st := statusOf(path, session)
-			st.Account = name
-			out.Logins = append(out.Logins, st)
+			out.Logins = append(out.Logins, statusOf(path, session))
 		}
 		if in.Account != "" && len(out.Logins) == 0 {
 			if len(names) == 0 {

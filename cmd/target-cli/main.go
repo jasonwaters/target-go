@@ -178,23 +178,25 @@ type usageError struct{ msg string }
 
 func (e usageError) Error() string { return e.msg }
 
-// sessionPath returns the session file for account ("" for the one chosen by the flags).
-func (a *app) sessionPath(account string) (string, error) {
-	if account == "" && a.sessionFile != "" {
+// sessionPath returns the session file chosen by the flags.
+func (a *app) sessionPath() (string, error) {
+	if a.sessionFile != "" {
 		return a.sessionFile, nil
-	}
-	if account == "" {
-		account = a.account
 	}
 	if a.sessionDir == "" {
 		return "", errors.New("no session directory: set TARGET_SESSION_DIR or pass -session")
 	}
-	return target.SessionPath(a.sessionDir, account)
+	return target.SessionPath(a.sessionDir, a.account)
+}
+
+// accountName is the login name in a session file's name (see target.SessionPath).
+func accountName(path string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "session-"), ".json")
 }
 
 // open returns a client for the chosen login, renewed if its token is about to run out.
 func (a *app) open(ctx context.Context) (*target.Client, error) {
-	path, err := a.sessionPath("")
+	path, err := a.sessionPath()
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +218,7 @@ func (a *app) print(v any) error {
 }
 
 func (a *app) setSession(ctx context.Context) error {
-	path, err := a.sessionPath("")
+	path, err := a.sessionPath()
 	if err != nil {
 		return err
 	}
@@ -229,14 +231,8 @@ func (a *app) setSession(ctx context.Context) error {
 		return usageError{err.Error()}
 	}
 
-	// Test the login by replaying the request it was copied from, which target.com itself just made.
 	client := target.NewClient(session, a.opts...)
-	if session.SourceURL != "" {
-		err = client.Check(ctx, session.SourceURL)
-	} else {
-		_, err = client.OrderHistory(ctx, target.PurchaseOnline, 1, 10)
-	}
-	if err != nil {
+	if err := client.Verify(ctx); err != nil {
 		return fmt.Errorf("not saved, Target refused the login: %w", err)
 	}
 	if err := target.SaveSession(path, session); err != nil {
@@ -274,7 +270,7 @@ type loginStatus struct {
 
 func statusOf(path string, s *target.Session) loginStatus {
 	st := loginStatus{
-		Account:       strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "session-"), ".json"),
+		Account:       accountName(path),
 		SessionFile:   path,
 		TargetGuestID: s.Account(),
 		SignedIn:      s.SignedIn(),
@@ -297,7 +293,7 @@ func formatTime(t time.Time) string {
 }
 
 func (a *app) status() error {
-	path, err := a.sessionPath("")
+	path, err := a.sessionPath()
 	if err != nil {
 		return err
 	}
@@ -309,7 +305,7 @@ func (a *app) status() error {
 }
 
 func (a *app) refresh(ctx context.Context) error {
-	path, err := a.sessionPath("")
+	path, err := a.sessionPath()
 	if err != nil {
 		return err
 	}
@@ -361,8 +357,8 @@ func (a *app) orders(ctx context.Context, args []string) error {
 	purchases := []*target.Purchase{}
 	failed := 0
 	for _, s := range summaries {
-		p, err := client.Purchase(ctx, s.ID)
-		if errors.Is(err, target.ErrNotAuthenticated) || errors.Is(err, target.ErrBlocked) || ctx.Err() != nil {
+		p, err := client.PurchaseOf(ctx, s)
+		if target.IsFatal(err) {
 			return err
 		}
 		if err != nil {

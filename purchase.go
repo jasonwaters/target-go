@@ -29,6 +29,8 @@ type Summary struct {
 	Total     float64       `json:"total" jsonschema:"grand total in dollars"`
 	OrderType string        `json:"order_type,omitempty" jsonschema:"Target's order type, e.g. Sales or STORES"`
 	Items     []SummaryItem `json:"items"`
+
+	entry *OrderSummary // the history entry it was made from, for PurchaseOf
 }
 
 // SummaryItem is an item of a Summary.
@@ -88,11 +90,13 @@ type Charge struct {
 
 // ChargeLine is a line of a Charge.
 type ChargeLine struct {
-	TCIN     string  `json:"tcin,omitempty"`
-	Name     string  `json:"name"`
-	Quantity float64 `json:"quantity"`
-	Amount   float64 `json:"amount" jsonschema:"what the line cost: after its discounts, with its shipping and tax; a charge's amounts add up to its total"`
-	Fee      bool    `json:"fee,omitempty" jsonschema:"not an item of the order, e.g. the bag fee (PAPER_BAG)"`
+	TCIN           string  `json:"tcin,omitempty"`
+	Name           string  `json:"name"`
+	Quantity       float64 `json:"quantity"`
+	Amount         float64 `json:"amount" jsonschema:"what the line cost: after its discounts, with its shipping and tax; a charge's amounts add up to its total"`
+	Fee            bool    `json:"fee,omitempty" jsonschema:"not an item of the order, e.g. the bag fee (PAPER_BAG)"`
+	ProductType    string  `json:"product_type,omitempty" jsonschema:"Target's category, from the order's line for the same item"`
+	ProductSubtype string  `json:"product_subtype,omitempty"`
 }
 
 // IsReceiptID reports whether id is an in-store receipt id (digit groups joined by dashes) rather
@@ -106,7 +110,7 @@ func SummaryOf(s OrderSummary) Summary {
 		kind = KindStore
 	}
 	placed, day := times(s.Date())
-	out := Summary{ID: s.ID(), Kind: kind, PlacedAt: placed, Date: day, Total: roundCents(float64(s.Summary.GrandTotal)), OrderType: s.OrderType, Items: []SummaryItem{}}
+	out := Summary{ID: s.ID(), Kind: kind, PlacedAt: placed, Date: day, Total: roundCents(float64(s.Summary.GrandTotal)), OrderType: s.OrderType, Items: []SummaryItem{}, entry: &s}
 	for _, line := range s.Lines() {
 		out.Items = append(out.Items, SummaryItem{TCIN: line.Item.TCIN, Name: line.Item.Name(), Quantity: line.Qty()})
 	}
@@ -115,102 +119,196 @@ func SummaryOf(s OrderSummary) Summary {
 
 // PurchaseFromStore converts an in-store receipt.
 func PurchaseFromStore(s *StoreOrder) *Purchase {
-	placed, day := times(s.OrderPurchaseDate)
-	p := &Purchase{
-		ID: s.StoreReceiptID, Kind: KindStore, PlacedAt: placed, Date: day, StoreID: s.StoreID,
-		Total:    roundCents(firstNonZero(float64(s.GrandTotal), float64(s.Summary.GrandTotal))),
-		Subtotal: roundCents(float64(s.Summary.TotalProductPrice)),
-		Tax:      roundCents(float64(s.Summary.TotalTaxes)),
-		Items:    purchaseItems(s.OrderLines),
-		Payments: payments(s.PaymentTransactions),
-	}
-	p.CardCharged = cardCharged(p.Payments, p.Total)
-	return p
+	return purchaseFromStore(s, nil)
 }
 
 // PurchaseFromOnline converts an online order and the invoices of its charges (none if it hasn't
 // been charged yet, or they weren't read). CardCharged adds up what the invoices charged to cards;
 // without invoices it's the total less what gift cards paid.
 func PurchaseFromOnline(o *OnlineOrder, invoices []*Invoice) *Purchase {
-	placed, day := times(o.OrderDate)
+	return purchaseFromOnline(o, invoices, nil)
+}
+
+// purchaseFromStore converts a receipt; h, if not nil, is its history entry (see PurchaseOptions.History).
+func purchaseFromStore(s *StoreOrder, h *OrderSummary) *Purchase {
+	if h == nil {
+		h = &OrderSummary{}
+	}
+	placed, day := times(cmp.Or(s.OrderPurchaseDate, h.Date()))
 	p := &Purchase{
-		ID: o.OrderNumber, Kind: KindOnline, PlacedAt: placed, Date: day,
-		Total:    roundCents(float64(o.Summary.GrandTotal)),
+		ID: cmp.Or(s.StoreReceiptID, h.ID()), Kind: KindStore, PlacedAt: placed, Date: day, StoreID: cmp.Or(s.StoreID, h.StoreID),
+		Total:    roundCents(cmp.Or(float64(s.GrandTotal), float64(s.Summary.GrandTotal), float64(h.Summary.GrandTotal))),
+		Subtotal: roundCents(float64(s.Summary.TotalProductPrice)),
+		Tax:      roundCents(float64(s.Summary.TotalTaxes)),
+		Items:    purchaseItems(s.OrderLines, lineNames(h.Lines())),
+		Payments: payments(s.PaymentTransactions),
+	}
+	p.CardCharged = cardCharged(p.Payments, p.Total)
+	return p
+}
+
+// purchaseFromOnline converts an online order; h, if not nil, is its history entry (see
+// PurchaseOptions.History).
+func purchaseFromOnline(o *OnlineOrder, invoices []*Invoice, h *OrderSummary) *Purchase {
+	if h == nil {
+		h = &OrderSummary{}
+	}
+	historyLines := h.Lines()
+	lines := o.Lines()
+	if len(lines) == 0 {
+		lines = historyLines
+	}
+	historyNames := lineNames(historyLines)
+	placed, day := times(cmp.Or(o.OrderDate, h.Date()))
+	p := &Purchase{
+		ID: cmp.Or(o.OrderNumber, h.ID()), Kind: KindOnline, PlacedAt: placed, Date: day,
+		Total:    onlineTotal(o, h),
 		Subtotal: roundCents(float64(o.Summary.TotalProductPrice)),
 		Tax:      roundCents(float64(o.Summary.TotalTaxes)),
-		Items:    purchaseItems(o.Lines()),
+		Items:    purchaseItems(lines, historyNames),
 		Payments: payments(o.Payments),
 	}
 	p.CardCharged = totalLessNonCard(p.Payments, p.Total)
+	if len(invoices) == 0 {
+		return p
+	}
 
-	names, keys := map[string]string{}, map[string]bool{}
-	for _, line := range o.Lines() {
-		if name := line.Item.Name(); name != "" && line.Item.TCIN != "" {
-			names[line.Item.TCIN] = name
-		}
-		if line.OrderLineKey != "" {
-			keys[line.OrderLineKey] = true
+	names := lineNames(lines)
+	for tcin, name := range historyNames {
+		if names[tcin] == "" {
+			names[tcin] = name
 		}
 	}
+	orderLines := map[string]OrderLine{}
+	for _, line := range lines {
+		if line.OrderLineKey != "" {
+			orderLines[line.OrderLineKey] = line
+		}
+	}
+	// What the invoices charged is what the bank saw; the order's payments can leave a tender out.
+	card := 0.0
 	for _, inv := range invoices {
-		chargedAt, chargeDay := times(inv.Date)
-		charge := Charge{InvoiceID: inv.ID, ChargedAt: chargedAt, Date: chargeDay, Total: roundCents(float64(inv.TotalAmount)), Payments: []Payment{}, Lines: []ChargeLine{}}
-		for _, t := range inv.Payments {
-			charge.Payments = append(charge.Payments, Payment{Type: t.Type, SubType: t.SubType, Name: t.SubTypeValue, Amount: roundCents(float64(t.TotalCharged)), Card: t.IsCard()})
-		}
-		charge.CardCharged = cardCharged(charge.Payments, charge.Total)
-		for _, l := range inv.Lines {
-			name := l.Item.Name()
-			if name == "" {
-				name = names[l.Item.TCIN]
-			}
-			charge.Lines = append(charge.Lines, ChargeLine{
-				TCIN: l.Item.TCIN, Name: name, Quantity: l.Quantity, Amount: roundCents(float64(l.EffectiveAmount)),
-				Fee: len(keys) > 0 && !keys[l.OrderLineKey],
-			})
-		}
+		charge := chargeFrom(inv, orderLines, names)
+		card += charge.CardCharged
 		p.Charges = append(p.Charges, charge)
 	}
-	if len(p.Charges) > 0 {
-		// What the invoices charged is what the bank saw; the order's payments can leave a tender out.
-		card := 0.0
-		for _, charge := range p.Charges {
-			card += charge.CardCharged
-		}
-		p.CardCharged = roundCents(card)
-	}
+	p.CardCharged = roundCents(card)
 	return p
+}
+
+// chargeFrom converts the invoice of one charge. Invoice lines carry only an item's TCIN and name
+// (sometimes not even the name): orderLines, the order's lines by key, give the rest, and names,
+// item names by TCIN, name a line sent without one. A line whose key isn't on the order is a fee.
+func chargeFrom(inv *Invoice, orderLines map[string]OrderLine, names map[string]string) Charge {
+	chargedAt, day := times(inv.Date)
+	charge := Charge{InvoiceID: inv.ID, ChargedAt: chargedAt, Date: day, Total: roundCents(float64(inv.TotalAmount)), Payments: []Payment{}, Lines: []ChargeLine{}}
+	for _, t := range inv.Payments {
+		charge.Payments = append(charge.Payments, Payment{Type: t.Type, SubType: t.SubType, Name: t.SubTypeValue, Amount: roundCents(float64(t.TotalCharged)), Card: t.IsCard()})
+	}
+	charge.CardCharged = cardCharged(charge.Payments, charge.Total)
+
+	// Target can split an order line over several invoice lines, each repeating the line's
+	// quantity: the parts are merged into one ChargeLine (at[key] is its index), whose quantity is
+	// worked out from the parts' (parts[i]) once all are seen.
+	at, parts := map[string]int{}, map[int][]float64{}
+	for _, l := range inv.Lines {
+		name := cmp.Or(l.Item.Name(), names[l.Item.TCIN])
+		amount := roundCents(float64(l.EffectiveAmount))
+		if i, seen := at[l.OrderLineKey]; seen {
+			merged := &charge.Lines[i]
+			merged.Amount = roundCents(merged.Amount + amount)
+			merged.Name = cmp.Or(merged.Name, name)
+			parts[i] = append(parts[i], l.Quantity)
+			continue
+		}
+		orderLine, onOrder := orderLines[l.OrderLineKey]
+		if onOrder {
+			at[l.OrderLineKey] = len(charge.Lines)
+			parts[len(charge.Lines)] = []float64{l.Quantity}
+		}
+		class := orderLine.Item.ProductClassification
+		charge.Lines = append(charge.Lines, ChargeLine{
+			TCIN: l.Item.TCIN, Name: name, Quantity: l.Quantity, Amount: amount,
+			Fee:         len(orderLines) > 0 && !onOrder,
+			ProductType: class.ProductTypeName, ProductSubtype: class.ProductSubtypeName,
+		})
+	}
+	for key, i := range at {
+		charge.Lines[i].Quantity = partsQuantity(parts[i], orderLines[key].Qty())
+	}
+	return charge
 }
 
 // Purchase fetches one order or receipt by id. For an online order it also reads the invoice of
 // every charge: two requests plus one per charge, where a receipt takes one.
 func (c *Client) Purchase(ctx context.Context, id string) (*Purchase, error) {
+	return ReadPurchase(ctx, c, id, PurchaseOptions{})
+}
+
+// PurchaseOf fetches the order or receipt a Summary lists, like Purchase, but with the history entry
+// the Summary was made from (see PurchaseOptions.History), which names items Target sent without a
+// name. For a Summary not made by Summaries or SummaryOf, it's Purchase(ctx, s.ID).
+func (c *Client) PurchaseOf(ctx context.Context, s Summary) (*Purchase, error) {
+	return ReadPurchase(ctx, c, s.ID, PurchaseOptions{History: s.entry})
+}
+
+// PurchaseReader is what ReadPurchase reads from: a Client, or a stand-in in tests.
+type PurchaseReader interface {
+	OnlineOrder(ctx context.Context, orderNumber string) (*OnlineOrder, error)
+	StoreOrder(ctx context.Context, receiptID string) (*StoreOrder, error)
+	Invoices(ctx context.Context, orderNumber string) (*InvoiceList, error)
+	Invoice(ctx context.Context, orderNumber, invoiceID string) (*Invoice, error)
+}
+
+// PurchaseOptions adjusts ReadPurchase.
+type PurchaseOptions struct {
+	// History is the purchase's entry in the order history, if the caller has it. Target sometimes
+	// sends an order or receipt line without its catalog fields while the history entry still has
+	// them: such an item is named from the entry's line with the same TCIN. The entry also stands in
+	// for an id, date or total the details lack, and for the lines of an online order sent without any.
+	History *OrderSummary
+	// SkipWholeInvoice leaves out the invoice of an online order charged once for exactly its total,
+	// saving a request: such an invoice doesn't change what was charged. The order then has no
+	// Charges, as if not charged yet, and CardCharged comes from the order. Any other charge is read,
+	// because it does change it: a bag fee the order total leaves out, a coupon, or a first shipment
+	// charged alone.
+	SkipWholeInvoice bool
+}
+
+// ReadPurchase fetches one order or receipt by id. A receipt takes one request. An online order
+// takes two (the order and its list of invoices) plus one per charge read (see PurchaseOptions).
+func ReadPurchase(ctx context.Context, r PurchaseReader, id string, opts PurchaseOptions) (*Purchase, error) {
 	if IsReceiptID(id) {
-		receipt, err := c.StoreOrder(ctx, id)
+		receipt, err := r.StoreOrder(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		return PurchaseFromStore(receipt), nil
+		receipt.StoreReceiptID = cmp.Or(receipt.StoreReceiptID, id)
+		return purchaseFromStore(receipt, opts.History), nil
 	}
-	order, err := c.OnlineOrder(ctx, id)
+	order, err := r.OnlineOrder(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	number := firstNonEmpty(order.OrderNumber, id)
+	number := cmp.Or(order.OrderNumber, id)
 	order.OrderNumber = number
-	list, err := c.Invoices(ctx, number)
+	list, err := r.Invoices(ctx, number)
 	if err != nil {
 		return nil, fmt.Errorf("reading the invoices of order %s: %w", number, err)
 	}
+	charges := list.Charges()
+	if opts.SkipWholeInvoice && len(charges) == 1 && roundCents(float64(charges[0].Amount)) == onlineTotal(order, opts.History) {
+		charges = nil
+	}
 	var invoices []*Invoice
-	for _, charge := range list.Charges() {
-		invoice, err := c.Invoice(ctx, number, charge.ID)
+	for _, charge := range charges {
+		invoice, err := r.Invoice(ctx, number, charge.ID)
 		if err != nil {
 			return nil, fmt.Errorf("reading invoice %s of order %s: %w", charge.ID, number, err)
 		}
 		invoices = append(invoices, invoice)
 	}
-	return PurchaseFromOnline(order, invoices), nil
+	return purchaseFromOnline(order, invoices, opts.History), nil
 }
 
 // ListOptions selects orders for Summaries.
@@ -257,7 +355,29 @@ func (c *Client) Summaries(ctx context.Context, opts ListOptions) ([]Summary, bo
 	return out, complete, nil
 }
 
-func purchaseItems(lines []OrderLine) []PurchaseItem {
+// onlineTotal is an online order's grand total, or its history entry's if the order has none.
+func onlineTotal(o *OnlineOrder, h *OrderSummary) float64 {
+	total := float64(o.Summary.GrandTotal)
+	if total == 0 && h != nil {
+		total = float64(h.Summary.GrandTotal)
+	}
+	return roundCents(total)
+}
+
+// lineNames maps the TCINs of lines that have a name to that name.
+func lineNames(lines []OrderLine) map[string]string {
+	names := map[string]string{}
+	for _, line := range lines {
+		if name := line.Item.Name(); name != "" && line.Item.TCIN != "" {
+			names[line.Item.TCIN] = name
+		}
+	}
+	return names
+}
+
+// purchaseItems converts the lines Target didn't cancel. A line sent without its name takes the
+// name in names for its TCIN, if any; otherwise its name stays empty.
+func purchaseItems(lines []OrderLine, names map[string]string) []PurchaseItem {
 	items := []PurchaseItem{}
 	for _, line := range lines {
 		qty := line.Qty()
@@ -265,8 +385,12 @@ func purchaseItems(lines []OrderLine) []PurchaseItem {
 			continue
 		}
 		unit := float64(line.Item.UnitPrice)
+		name := line.Item.Name()
+		if name == "" {
+			name = names[line.Item.TCIN]
+		}
 		items = append(items, PurchaseItem{
-			TCIN: line.Item.TCIN, Name: line.Item.Name(), Quantity: qty,
+			TCIN: line.Item.TCIN, Name: name, Quantity: qty,
 			UnitPrice: roundCents(unit), Price: roundCents(unit * qty),
 			ProductType:    line.Item.ProductClassification.ProductTypeName,
 			ProductSubtype: line.Item.ProductClassification.ProductSubtypeName,
@@ -283,18 +407,20 @@ func payments(tenders []PaymentTransaction) []Payment {
 	return out
 }
 
-// cardCharged adds up the card tenders; with no tenders listed it's the total.
+// cardCharged adds up the card tenders. With no tender amounts listed it's the total: missing
+// payment details aren't a sign that nothing was charged.
 func cardCharged(tenders []Payment, total float64) float64 {
-	if len(tenders) == 0 {
-		return total
-	}
-	sum := 0.0
+	card, listed := 0.0, false
 	for _, t := range tenders {
+		listed = listed || t.Amount != 0
 		if t.Card {
-			sum += t.Amount
+			card += t.Amount
 		}
 	}
-	return roundCents(sum)
+	if !listed {
+		return total
+	}
+	return roundCents(card)
 }
 
 // totalLessNonCard is what an online order charged to cards: the total less what gift cards and other
@@ -319,15 +445,24 @@ func times(s string) (string, string) {
 	return t.Format(time.RFC3339), t.In(time.Local).Format("2006-01-02")
 }
 
-func firstNonZero(values ...float64) float64 {
-	for _, v := range values {
-		if v != 0 {
-			return v
-		}
-	}
-	return 0
-}
-
 func roundCents(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// partsQuantity is the quantity of an order line Target split over several invoice lines. The parts
+// seen so far each repeat the order line's quantity (ordered), which then counts once; parts with
+// quantities of their own add up.
+func partsQuantity(parts []float64, ordered float64) float64 {
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	sum, repeated := 0.0, true
+	for _, q := range parts {
+		sum += q
+		repeated = repeated && q == ordered
+	}
+	if repeated {
+		return ordered
+	}
+	return sum
 }

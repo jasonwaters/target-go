@@ -1,6 +1,7 @@
 package target
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -48,7 +49,7 @@ func (c *Client) renew(ctx context.Context) error {
 		return fmt.Errorf("%w: no saved Target session", ErrNotAuthenticated)
 	}
 	before := c.session.claims("accessToken")
-	account := firstNonEmpty(before.Sub, c.session.claims("idToken").Sub)
+	account := c.session.Account()
 	if err := c.pace(ctx); err != nil {
 		return err
 	}
@@ -80,15 +81,17 @@ func (c *Client) renew(ctx context.Context) error {
 		return fmt.Errorf("target: renewing login: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	// The body is only scanned for a challenge page, which shows its markers early.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, pageScanBytes))
+	cookies := resp.Cookies()
 	var names []string
-	for _, ck := range resp.Cookies() {
+	for _, ck := range cookies {
 		names = append(names, ck.Name)
 	}
 	c.logger.Debug("target login renewal", "status", resp.StatusCode, "cookies", strings.Join(names, ","),
 		"location", resp.Header.Get("Location"), "bytes", len(body))
 
-	merged := mergeCookies(c.session.Cookie, resp.Cookies(), time.Now())
+	merged := mergeCookies(c.session.Cookie, cookies, time.Now())
 	after := (&Session{Cookie: merged}).claims("accessToken")
 	switch {
 	case after.Exp <= before.Exp && isPageChallenge(body):
@@ -103,11 +106,13 @@ func (c *Client) renew(ctx context.Context) error {
 	return nil
 }
 
+// pageScanBytes is how much of a target.com page is read to look for a challenge.
+const pageScanBytes = 256 << 10
+
 // isPageChallenge spots PerimeterX's challenge page. Ordinary target.com pages embed the
 // PerimeterX script (and its _pxAppId) too, so only the challenge's own markers count.
 func isPageChallenge(body []byte) bool {
-	lower := strings.ToLower(string(body[:min(len(body), 256<<10)]))
-	return strings.Contains(lower, "px-captcha") || strings.Contains(lower, "press & hold")
+	return containsAny(body, pageScanBytes, challengeMarkers)
 }
 
 // tokenClaims are the JWT claims Refresh checks: sub is the account, sut is "R" for a signed-in
@@ -149,7 +154,7 @@ func (s *Session) AccessTokenExpiry() (time.Time, bool) {
 // Account returns the Target account (guest id) the login belongs to, from the accessToken or
 // idToken cookie, or "" if neither can be read.
 func (s *Session) Account() string {
-	return firstNonEmpty(s.claims("accessToken").Sub, s.claims("idToken").Sub)
+	return cmp.Or(s.claims("accessToken").Sub, s.claims("idToken").Sub)
 }
 
 // SignedIn reports whether the access token is a signed-in one; Target hands out anonymous guest

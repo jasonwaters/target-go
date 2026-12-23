@@ -81,6 +81,9 @@ func TestPurchaseFromStore(t *testing.T) {
 		{PaymentType: "TARGETDEBIT", PaymentSubType: "NONE", SubTypeValue: "Target Circle Debit Card", Amount: 24.27},
 	}
 	assert.InDelta(t, 24.27, PurchaseFromStore(&receipt).CardCharged, 1e-9, "the bag discount isn't charged")
+
+	receipt.PaymentTransactions = []PaymentTransaction{{PaymentType: "CREDIT_CARD"}}
+	assert.InDelta(t, 24.42, PurchaseFromStore(&receipt).CardCharged, 1e-9, "a tender without an amount: the total")
 }
 
 func TestPurchaseFromOnlineWithCharges(t *testing.T) {
@@ -100,7 +103,7 @@ func TestPurchaseFromOnlineWithCharges(t *testing.T) {
 	assert.InDelta(t, 25.82, c.Total, 1e-9)
 	assert.InDelta(t, 25.82, c.CardCharged, 1e-9)
 	require.Len(t, c.Lines, 3)
-	assert.Equal(t, ChargeLine{TCIN: "89120321", Name: "LEGO City F1 Williams Racing & Haas F1 Race Cars 60464", Quantity: 1, Amount: 21.54}, c.Lines[0])
+	assert.Equal(t, ChargeLine{TCIN: "89120321", Name: "LEGO City F1 Williams Racing & Haas F1 Race Cars 60464", Quantity: 1, Amount: 21.54, ProductType: "TOYS"}, c.Lines[0], "typed from the order's line")
 	assert.True(t, c.Lines[2].Fee, "the PAPER_BAG line isn't on the order")
 	assert.False(t, c.Lines[1].Fee)
 	sum := 0.0
@@ -216,4 +219,221 @@ func TestClientSummaries(t *testing.T) {
 
 	_, _, err = client.Summaries(context.Background(), ListOptions{Since: since, Kinds: []string{"mail"}})
 	assert.Error(t, err)
+}
+
+func TestClientPurchaseOf(t *testing.T) {
+	var order OnlineOrder
+	loadJSON(t, "online_order.json", &order)
+	order.Packages[0].OrderLines[0].Item.Description = "" // sent without its catalog fields
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/post_orders/v1/orders/history":
+			serveFile(t, "history_online.json")(w, r)
+		case "/post_orders/v1/" + order.OrderNumber:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(order)
+		default:
+			http.NotFound(w, r) // no invoices: not charged yet
+		}
+	})
+	ctx := context.Background()
+	summaries, _, err := client.Summaries(ctx, ListOptions{Since: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Kinds: []string{KindOnline}})
+	require.NoError(t, err)
+	require.Len(t, summaries, 1)
+
+	p, err := client.PurchaseOf(ctx, summaries[0])
+	require.NoError(t, err)
+	assert.Equal(t, "LEGO City F1 Williams Racing & Haas F1 Race Cars 60464", p.Items[0].Name, "named from the history entry")
+
+	p, err = client.Purchase(ctx, summaries[0].ID)
+	require.NoError(t, err)
+	assert.Empty(t, p.Items[0].Name, "Purchase has no history entry")
+
+	p, err = client.PurchaseOf(ctx, Summary{ID: order.OrderNumber})
+	require.NoError(t, err)
+	assert.Empty(t, p.Items[0].Name, "a Summary made by hand has no entry either")
+}
+
+type fakeReader struct {
+	online   *OnlineOrder
+	store    *StoreOrder
+	list     *InvoiceList
+	invoices map[string]*Invoice
+	calls    []string
+}
+
+func (f *fakeReader) OnlineOrder(_ context.Context, n string) (*OnlineOrder, error) {
+	f.calls = append(f.calls, "online "+n)
+	return f.online, nil
+}
+
+func (f *fakeReader) StoreOrder(_ context.Context, id string) (*StoreOrder, error) {
+	f.calls = append(f.calls, "store "+id)
+	return f.store, nil
+}
+
+func (f *fakeReader) Invoices(_ context.Context, n string) (*InvoiceList, error) {
+	f.calls = append(f.calls, "invoices "+n)
+	if f.list == nil {
+		return &InvoiceList{}, nil
+	}
+	return f.list, nil
+}
+
+func (f *fakeReader) Invoice(_ context.Context, n, id string) (*Invoice, error) {
+	f.calls = append(f.calls, "invoice "+id)
+	if inv := f.invoices[id]; inv != nil {
+		return inv, nil
+	}
+	return nil, fmt.Errorf("%w: invoice %s", ErrNotFound, id)
+}
+
+// oneChargeReader serves split_order.json charged once: invoice 3000 has every line of the two
+// split invoices, the PAPER_BAG line included, for $72.69 on the Target Circle Debit Card.
+func oneChargeReader(t *testing.T) *fakeReader {
+	var order OnlineOrder
+	var first, second Invoice
+	loadJSON(t, "split_order.json", &order)
+	loadJSON(t, "split_invoice_2001.json", &first)
+	loadJSON(t, "split_invoice_2002.json", &second)
+	whole := first
+	whole.ID, whole.TotalAmount = "3000", 72.69
+	whole.Lines = append(append([]InvoiceLine{}, first.Lines...), second.Lines...)
+	whole.Payments = []InvoicePayment{{Type: "TARGETDEBIT", SubType: "NONE", TotalCharged: 72.69}}
+	return &fakeReader{
+		online:   &order,
+		list:     &InvoiceList{Invoices: []InvoiceSummary{{ID: "3000", Type: "SHIPMENT", Date: whole.Date, Amount: 72.69}}},
+		invoices: map[string]*Invoice{"3000": &whole},
+	}
+}
+
+func TestReadPurchaseSkipWholeInvoice(t *testing.T) {
+	ctx := context.Background()
+	skip := PurchaseOptions{SkipWholeInvoice: true}
+
+	t.Run("charged once for its total: not read", func(t *testing.T) {
+		r := oneChargeReader(t)
+		p, err := ReadPurchase(ctx, r, "912002800000001", skip)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"online 912002800000001", "invoices 912002800000001"}, r.calls)
+		assert.Empty(t, p.Charges)
+		assert.InDelta(t, 72.69, p.CardCharged, 1e-9)
+
+		r.calls = nil
+		p, err = ReadPurchase(ctx, r, "912002800000001", PurchaseOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, r.calls, "invoice 3000", "read by default")
+		assert.Len(t, p.Charges, 1)
+	})
+
+	// Bug (2026-11-13): a store pickup's grand total left out the 20-cent bag fee its one invoice
+	// charged ($51.29 total, $51.49 charged and in the bank), so the order never matched.
+	t.Run("a bag fee the total leaves out", func(t *testing.T) {
+		r := oneChargeReader(t)
+		r.online.Summary.GrandTotal = 72.49
+		p, err := ReadPurchase(ctx, r, "912002800000001", skip)
+		require.NoError(t, err)
+		assert.Contains(t, r.calls, "invoice 3000")
+		require.Len(t, p.Charges, 1)
+		assert.InDelta(t, 72.49, p.Total, 1e-9)
+		assert.InDelta(t, 72.69, p.CardCharged, 1e-9, "what the invoice charged, fee included")
+	})
+
+	t.Run("a coupon on the invoice", func(t *testing.T) {
+		r := oneChargeReader(t)
+		r.list.Invoices[0].Amount = 73.69
+		inv := r.invoices["3000"]
+		inv.TotalAmount = 73.69
+		inv.Payments = []InvoicePayment{{Type: "MANUFACTURERCOUPON", SubType: "DIGITAL", TotalCharged: 1}, {Type: "TARGETDEBIT", SubType: "NONE", TotalCharged: 72.69}}
+		p, err := ReadPurchase(ctx, r, "912002800000001", skip)
+		require.NoError(t, err)
+		require.Len(t, p.Charges, 1)
+		assert.InDelta(t, 72.69, p.CardCharged, 1e-9)
+	})
+
+	t.Run("a first shipment charged alone", func(t *testing.T) {
+		r := oneChargeReader(t)
+		var first Invoice
+		loadJSON(t, "split_invoice_2001.json", &first)
+		r.list.Invoices[0] = InvoiceSummary{ID: "2001", Type: "SHIPMENT", Date: first.Date, Amount: first.TotalAmount}
+		r.invoices["2001"] = &first
+		p, err := ReadPurchase(ctx, r, "912002800000001", skip)
+		require.NoError(t, err)
+		require.Len(t, p.Charges, 1)
+		assert.InDelta(t, 25.82, p.CardCharged, 1e-9)
+	})
+}
+
+// Target sometimes sends a line without its catalog fields (name, product type) while the history
+// entry still has them (seen 2026-10-11 on a receipt).
+func TestReadPurchaseHistory(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a receipt item named from the history entry", func(t *testing.T) {
+		var receipt StoreOrder
+		loadJSON(t, "store_order.json", &receipt)
+		receipt.OrderLines[1].Item = Item{TCIN: "54191097", UnitPrice: 12}
+		r := &fakeReader{store: &receipt}
+		history := OrderSummary{StoreReceiptID: receipt.StoreReceiptID, OrderLines: []OrderLine{{Item: Item{TCIN: "54191097", Description: "Men&#39;s Crew Socks 6pk - Gray"}}}}
+
+		p, err := ReadPurchase(ctx, r, receipt.StoreReceiptID, PurchaseOptions{History: &history})
+		require.NoError(t, err)
+		assert.Equal(t, "Men's Crew Socks 6pk - Gray", p.Items[1].Name)
+		assert.InDelta(t, 12, p.Items[1].Price, 1e-9)
+
+		p, err = ReadPurchase(ctx, r, receipt.StoreReceiptID, PurchaseOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, p.Items[1].Name, "nothing to name it from")
+	})
+
+	t.Run("an invoice line named from the history entry", func(t *testing.T) {
+		r := oneChargeReader(t)
+		r.online.Packages[0].OrderLines[0].Item.Description = ""
+		r.invoices["3000"].Lines[0].Item.Description = ""
+		history := OrderSummary{OrderNumber: "912002800000001", Packages: []Package{{OrderLines: []OrderLine{{Item: Item{TCIN: "89120321", Description: "LEGO City F1 Williams Racing &#38; Haas F1 Race Cars 60464"}}}}}}
+		p, err := ReadPurchase(ctx, r, "912002800000001", PurchaseOptions{History: &history})
+		require.NoError(t, err)
+		assert.Equal(t, "LEGO City F1 Williams Racing & Haas F1 Race Cars 60464", p.Items[0].Name)
+		assert.Equal(t, "LEGO City F1 Williams Racing & Haas F1 Race Cars 60464", p.Charges[0].Lines[0].Name)
+	})
+
+	t.Run("an online order sent without lines or total", func(t *testing.T) {
+		var order OnlineOrder
+		var history OrderHistoryResponse
+		loadJSON(t, "online_order.json", &order)
+		loadJSON(t, "history_online.json", &history)
+		entry := history.Orders[0]
+		entry.OrderLines, entry.Packages = nil, order.Packages
+		order.Packages, order.Summary = nil, Totals{}
+		p, err := ReadPurchase(ctx, &fakeReader{online: &order}, order.OrderNumber, PurchaseOptions{History: &entry})
+		require.NoError(t, err)
+		assert.Len(t, p.Items, 2)
+		assert.InDelta(t, 35.67, p.Total, 1e-9)
+		assert.InDelta(t, 35.67, p.CardCharged, 1e-9)
+	})
+}
+
+// Target can split one order line over several lines of an invoice (seen in 3 invoices, e.g. two
+// units of an item with a coupon on one), and every part repeats the order line's quantity. Listed
+// as they come, 2 pajama sets read as 4.
+func TestChargeLinesSplitByTarget(t *testing.T) {
+	var order OnlineOrder
+	var second Invoice
+	loadJSON(t, "split_order.json", &order)
+	loadJSON(t, "split_invoice_2002.json", &second)
+	pajamas := second.Lines[1]
+	first, rest := pajamas, pajamas
+	first.EffectiveAmount, rest.EffectiveAmount = 15.16, 17.17
+	second.Lines = []InvoiceLine{second.Lines[0], first, rest}
+
+	lines := PurchaseFromOnline(&order, []*Invoice{&second}).Charges[0].Lines
+	require.Len(t, lines, 2, "one line per order line")
+	assert.Equal(t, ChargeLine{TCIN: pajamas.Item.TCIN, Name: "Boys' Pajama Set - Blue 8", Quantity: 2, Amount: 32.33, ProductType: "APPAREL"}, lines[1])
+
+	// Parts with quantities of their own add up.
+	first.Quantity, rest.Quantity = 1, 1
+	second.Lines = []InvoiceLine{second.Lines[0], first, rest}
+	lines = PurchaseFromOnline(&order, []*Invoice{&second}).Charges[0].Lines
+	require.Len(t, lines, 2)
+	assert.InDelta(t, 2, lines[1].Quantity, 1e-9)
 }

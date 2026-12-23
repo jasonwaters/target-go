@@ -82,7 +82,9 @@ few seconds per order.
 ```
 
 An online order shipped in parts can be charged once per shipment, so match bank transactions to
-`charges`, not to `total`. In-store receipts are one charge, `card_charged`.
+`charges`, not to `total`. In-store receipts are one charge, `card_charged`. Even an order charged
+once can be charged more than its `total` (a bag fee the total leaves out), which `card_charged`
+includes.
 
 ## MCP server
 
@@ -136,7 +138,12 @@ if err != nil { … }
 if _, err := client.EnsureFresh(ctx, 15*time.Minute); err != nil { … }
 
 summaries, complete, err := client.Summaries(ctx, target.ListOptions{Since: time.Now().AddDate(0, 0, -30)})
-p, err := client.Purchase(ctx, summaries[0].ID)
+p, err := client.PurchaseOf(ctx, summaries[0])            // its history entry names items Target sent without one
+p, err = client.Purchase(ctx, "912000000000001")           // by id alone
+
+// With the history entry (target.HistorySince), and without the one request that can't change
+// what was charged: an order charged once for exactly its total then has no charges.
+p, err = target.ReadPurchase(ctx, client, entry.ID(), target.PurchaseOptions{History: &entry, SkipWholeInvoice: true})
 
 // Target's own responses, for fields the Purchase view leaves out:
 order, err := client.OnlineOrder(ctx, "912000000000001")
@@ -145,13 +152,14 @@ invoices, err := client.Invoices(ctx, "912000000000001")   // invoices.Charges()
 raw, err := client.Get(ctx, "/post_orders/v1/912000000000001")
 ```
 
-Logins: `ParseSession` reads a pasted cURL command or Cookie header, `SaveSession`/`LoadSession`
-store it, and `Refresh` renews it. A client made with `Open` re-reads the file before renewing and
+Logins: `ParseSession` reads a pasted cURL command or Cookie header, `Client.Verify` tests it,
+`SaveSession`/`LoadSession` store it, and `Refresh` renews it. A client made with `Open` re-reads the file before renewing and
 saves the renewal at once, under a lock (`<file>.lock`) that other programs using the same file
 take too, so they can share a login on one machine. With `NewClient`, saving is up to you.
 
 Errors: `ErrNotAuthenticated` (no login, or Target rejected it, or it can't be renewed),
-`ErrBlocked` (bot protection or HTTP 429), `ErrNotFound`. Requests are paced with `WithPacing`
+`ErrBlocked` (bot protection or HTTP 429), `ErrNotFound`. `IsFatal(err)` tells an error that stops
+every request (the first two, or the context ending) from one about a single order. Requests are paced with `WithPacing`
 (default 3 s plus up to 2 s of jitter); `WithDumpDir` saves every response.
 
 ## Development
